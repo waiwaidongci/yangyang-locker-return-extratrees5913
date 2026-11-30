@@ -13,7 +13,7 @@ from src.enums import Role
 from src.errors import configure_errors
 from src.middleware import limit_body, request_context
 from src.models import audit
-from src.routes import auth, datasets, reviews, runs
+from src.routes import auth, datasets, inspection, reviews, runs
 from src.security import require
 
 
@@ -39,7 +39,7 @@ app = FastAPI(title=contract.TITLE, description=contract.WORKFLOW, version="1.0.
 configure_errors(app)
 app.middleware("http")(limit_body)
 app.middleware("http")(request_context)
-for router in (auth.router, datasets.router, runs.router, reviews.router):
+for router in (auth.router, datasets.router, runs.router, reviews.router, inspection.router):
     app.include_router(router, prefix="/api")
 
 

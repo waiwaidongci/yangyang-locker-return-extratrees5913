@@ -55,6 +55,26 @@ curl --fail http://127.0.0.1:18295/api/auth/login \
 
 审批后，值班员以两人可完成的复核次数 `capacity` 领取清单。先按清台倒计时排序，同一截止时间优先处理实物证据冲突，再按复核概率排序。响应包含柜区和原因计数、延期复核 ID 及常规核对数。实物交由服务台依现有流程签认；交接响应本身只分配复核。用 `capacity=0` 检查全部待复核编号进入延期名单，用 `capacity=5` 检查下发五条记录及柜区总数。
 
+## 闭馆免检归位与柜区抽检
+
+审批通过的运行可由审核员在 `POST /api/inspection-programs` 建立免检归位计划。计划先从发布产物里定下两类物件：模型判低风险的 `routine-checklist` 件为拟免二检对象，`physical-evidence-conflict` 件不享受免检、开计划即进补查队列。拟免物件再按柜区独立随机抽检（`zone_sample_size`、`sampling_seed` 确定，同种子结果可复现），每个柜区抽样数不超过该区候选数。
+
+计划参数含值班门槛 `duty_threshold`、置信水平 `confidence`（默认 0.95）和补查余位 `recheck_capacity`。写接口均支持 `Idempotency-Key`，同键重放返回首个账本事件，不重复计数或占位。
+
+### 归位、回单与停发闸门
+
+- `POST /api/inspection-programs/{id}/reshelve`：未抽中的低风险件直接 `exempt-reshelved`；抽中件进入 `sampled-pending-receipt`，归位时快照当时柜区漏复核率上界。柜区一旦停发，后续免检归位返回 409。
+- `POST /api/inspection-programs/{id}/receipts`：登记抽检回单。缺回单（`receipt_present=false`）或确认有误一律按漏复核计入分子，已查数计入分母。柜区按 Clopper–Pearson 单侧置信上界（缺回单计入漏检）重算，**上界不超过值班门槛才放行，越线立即停发且不自动恢复**。
+- `POST /api/inspection-programs/{id}/corrections`：更正回单只追加更正计数，不抹掉原漏检口径；停发区即使收到更正也保持停发。
+- 越线停发时，同柜区已免检归位的物件自动进补查队列（优先级 `stopped-zone-exempt`），触发越线的抽中件本身也入队。
+
+### 补查派位与回读
+
+- `POST /api/inspection-programs/{id}/recheck-allocations`：余位先给实物冲突件，再给停发区已免检归位件，手工补查请求最后；同级按账本入账次序（`origin_seq`）排队。**已开查的照查不回挪，排不下的留 `waiting`，重试不重复占位**（派位只领取 `waiting` 任务）。
+- `POST /api/inspection-programs/{id}/recheck-tasks/{task_id}/complete`：补查完成，物件置 `recheck-done`。
+- `GET /api/inspection-programs/{id}/items/{item_id}`：回读物件全状态，含归位时的上界快照 `reshelve_miss_rate_upper_bound`、归位事件 id 及补查任务去向。
+- `GET /api/inspection-programs/{id}/events`：按入账次序回读全局账本（归位、回单、更正、补查请求/派位/完成），更正与免检归位并发时以同一递增 `seq` 定序。
+
 ## 观测与算法
 
 每行均需提供批次内唯一的 `id`。范围、参数默认值和错误由 `/api/workflow` 与 API 共同约束。
@@ -80,5 +100,18 @@ curl --fail http://127.0.0.1:18295/api/auth/login \
 - `backend/migrations/` 保存数据库约束。角色、作业状态及审核枚举同时见 `backend/src/enums.py`。
 
 本地开发可在宿主机运行 Python 3.11。安装 `backend/requirements.txt` 并设置 `DATABASE_URL`、`REDIS_URL`、`JWT_SECRET` 后，在 `backend/` 执行 `uvicorn src.app:app` 及 `python -m src.worker`。也可以直接通过 Compose 验证完整工作流。
+
+### 自动化测试
+
+`backend/tests/` 含三组测试，需可连通的 PostgreSQL 与 Redis：
+
+```bash
+cd backend
+python -m unittest tests.test_inspection_domain      # 统计上界、分区抽样、派位、闸门纯函数
+python -m unittest tests.test_inspection_flow        # 走 HTTP 栈的端到端工作流（16 项断言场景）
+python -m unittest tests.test_inspection_concurrency # 并行归位/派位的账本次序与不重复占位
+```
+
+抽检上界采用 Clopper–Pearson 单侧区间，缺回单计入漏复核分子；置信水平由计划参数 `confidence` 给出，默认 0.95。
 
 License: MIT
